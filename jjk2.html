@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>JJK — Ocean + Finger Anchors (Instant Purple Fusion)</title>
+  <style>
+    html, body { height: 100%; margin: 0; background:#000; overflow:hidden; font-family: 'Segoe UI', sans-serif; }
+    #hud {
+      position:fixed; top:20px; left:20px; z-index:50; color:white;
+      background:rgba(0,0,0,0.6); border:1px solid rgba(255,255,255,0.2);
+      border-radius:15px; padding:15px; backdrop-filter: blur(10px); pointer-events:none;
+      min-width: 320px;
+    }
+    #techText { font-size: 26px; font-weight: 900; text-transform: uppercase; letter-spacing: 2px; }
+    #sub { font-size:11px; margin-top:6px; opacity:0.75; line-height:1.35; }
+    #pill {
+      display:inline-block; margin-top:10px; font-size:11px; opacity:.85;
+      padding:4px 10px; border-radius:999px; border:1px solid rgba(255,255,255,.15);
+      background:rgba(0,0,0,.25);
+    }
+
+    #camWrap {
+      position: fixed; top: 20px; right: 20px; width: 220px; aspect-ratio: 4/3;
+      border-radius: 12px; overflow: hidden; border: 2px solid rgba(255,255,255,0.3);
+      z-index: 100; background: #000;
+    }
+    #debugVideo { width:100%; height:100%; object-fit:cover; transform:scaleX(-1); position: absolute; }
+    #handCanvas { width:100%; height:100%; position: absolute; transform:scaleX(-1); z-index: 101; }
+  </style>
+
+  <script type="importmap">
+    { "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js", "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/" } }
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+</head>
+<body>
+  <div id="hud">
+    <div id="techText" style="color:#00d4ff;">NEUTRAL</div>
+    <div id="sub">
+      Neutral = océano tranquilo<br/>
+      🔴 1 dedo (índice) → sale del tip<br/>
+      🔵 2 dedos (índice+medio) → sale entre tips<br/>
+      🟣 Acerca 🔴 y 🔵 → PÚRPURA instantáneo (fusión real)<br/>
+      🌀 Dedos cruzados → Void
+    </div>
+    <div id="pill">Anchor: dedos</div>
+  </div>
+
+  <div id="camWrap">
+    <video id="debugVideo" playsinline></video>
+    <canvas id="handCanvas"></canvas>
+  </div>
+
+<script type="module">
+  import * as THREE from "three";
+  import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+  import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+  import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+
+  // ---------- helpers ----------
+  const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  const lerp=(a,b,t)=>a+(b-a)*t;
+  const smooth01=(t)=>t*t*(3-2*t);
+
+  function hash2(x,y){
+    const s = Math.sin(x*127.1 + y*311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  }
+  function fade(t){ return t*t*(3-2*t); }
+  function vnoise2(x,y){
+    const ix=Math.floor(x), iy=Math.floor(y);
+    const fx=x-ix, fy=y-iy;
+    const u=fade(fx), v=fade(fy);
+    const a=hash2(ix,iy);
+    const b=hash2(ix+1,iy);
+    const c=hash2(ix,iy+1);
+    const d=hash2(ix+1,iy+1);
+    return lerp(lerp(a,b,u), lerp(c,d,u), v);
+  }
+
+  // ---------- THREE ----------
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 2000);
+  camera.position.z = 140;
+
+  const renderer = new THREE.WebGLRenderer({ antialias: false });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  document.body.appendChild(renderer.domElement);
+
+  const composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.65, 0.6, 0.16);
+  composer.addPass(bloomPass);
+
+  // Convert landmark -> world point on plane z=0 (video espejado)
+  function lmToWorldXY(lm, zPlane = 0) {
+    const nx = (1 - lm.x) * 2 - 1;
+    const ny = -(lm.y * 2 - 1);
+    const v = new THREE.Vector3(nx, ny, 0.5).unproject(camera);
+    const dir = v.sub(camera.position).normalize();
+    const t = (zPlane - camera.position.z) / dir.z;
+    return camera.position.clone().add(dir.multiplyScalar(t));
+  }
+
+  // ---------- TECH STATE ----------
+  const TECH = { NEUTRAL:'NEUTRAL', RED:'ROJO', BLUE:'AZUL', PURPLE:'PÚRPURA', VOID:'VACÍO' };
+  let activeTech = TECH.NEUTRAL;
+
+  // Instant purple when anchors are near
+  const PURPLE_NEAR_WORLD = 20;   // sube/baja si quieres más fácil/difícil
+
+  // purpleBlend = “qué tan fusionado está visualmente” (0..1)
+  let purpleBlend = 0;
+
+  // Anchors
+  const redAnchor = new THREE.Vector3(0,0,0);
+  const blueAnchor = new THREE.Vector3(0,0,0);
+  let hasRedAnchor = false;
+  let hasBlueAnchor = false;
+
+  const redAnchorSm = new THREE.Vector3(0,0,0);
+  const blueAnchorSm = new THREE.Vector3(0,0,0);
+
+  // ---------- FX BUFFER ----------
+  const MAX = 22000;
+  const fxPos = new Float32Array(MAX * 3);
+  const fxCol = new Float32Array(MAX * 3);
+  const fxVel = new Float32Array(MAX * 3);
+  const fxSize = new Float32Array(MAX);
+  const fxLife = new Float32Array(MAX);
+  let fxHead = 0;
+
+  const fxGeom = new THREE.BufferGeometry();
+  fxGeom.setAttribute("position", new THREE.BufferAttribute(fxPos, 3));
+  fxGeom.setAttribute("color", new THREE.BufferAttribute(fxCol, 3));
+  fxGeom.setAttribute("size", new THREE.BufferAttribute(fxSize, 1));
+
+  // ---------- OCEAN GRID ----------
+  const GRID_X = 170;
+  const GRID_Y = 100;
+  const OCEAN_COUNT = GRID_X * GRID_Y;
+
+  const ocPos = new Float32Array(OCEAN_COUNT * 3);
+  const ocCol = new Float32Array(OCEAN_COUNT * 3);
+  const ocSize = new Float32Array(OCEAN_COUNT);
+
+  const baseX = new Float32Array(OCEAN_COUNT);
+  const baseY = new Float32Array(OCEAN_COUNT);
+
+  const oceanW = 360;
+  const oceanH = 210;
+
+  let idx = 0;
+  for(let y=0;y<GRID_Y;y++){
+    for(let x=0;x<GRID_X;x++){
+      const u = x/(GRID_X-1);
+      const v = y/(GRID_Y-1);
+      const px = (u - 0.5) * oceanW;
+      const py = (v - 0.5) * oceanH;
+
+      baseX[idx]=px; baseY[idx]=py;
+
+      ocPos[idx*3] = px;
+      ocPos[idx*3+1] = py;
+      ocPos[idx*3+2] = 0;
+
+      ocCol[idx*3] = 0.06;
+      ocCol[idx*3+1] = 0.14;
+      ocCol[idx*3+2] = 0.28;
+
+      ocSize[idx] = 0.65 + Math.random()*0.55;
+      idx++;
+    }
+  }
+
+  const oceanGeom = new THREE.BufferGeometry();
+  oceanGeom.setAttribute("position", new THREE.BufferAttribute(ocPos, 3));
+  oceanGeom.setAttribute("color", new THREE.BufferAttribute(ocCol, 3));
+  oceanGeom.setAttribute("size", new THREE.BufferAttribute(ocSize, 1));
+
+  // ---------- material (shared) ----------
+  const sharedPointsMat = new THREE.ShaderMaterial({
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    vertexShader: `
+      attribute float size;
+      attribute vec3 color;
+      varying vec3 vColor;
+      varying float vFade;
+      void main(){
+        vColor = color;
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        float z = max(1.0, -mvPosition.z);
+        gl_PointSize = size * (430.0 / z);
+        gl_Position = projectionMatrix * mvPosition;
+        vFade = clamp(1.0 - (abs(mvPosition.z) / 380.0), 0.35, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vColor;
+      varying float vFade;
+      void main(){
+        float r = length(gl_PointCoord - vec2(0.5));
+        if (r > 0.5) discard;
+        float core = smoothstep(0.5, 0.0, r);
+        float halo = smoothstep(0.9, 0.2, r) * 0.18;
+        float a = (core + halo) * vFade;
+        gl_FragColor = vec4(vColor + core*0.25, a);
+      }
+    `
+  });
+
+  scene.add(new THREE.Points(oceanGeom, sharedPointsMat));
+  scene.add(new THREE.Points(fxGeom, sharedPointsMat));
+
+  // ---------- palettes ----------
+  const COL_RED   = { r:1.0,  g:0.18, b:0.10 };
+  const COL_BLUE  = { r:0.12, g:0.62, b:1.0  };
+  const COL_VOID  = { r:0.35, g:0.98, b:1.0  };
+  const COL_PURP  = { r:0.72, g:0.06, b:1.0  };
+
+  function mixRGB(a,b,t){
+    return { r:lerp(a.r,b.r,t), g:lerp(a.g,b.g,t), b:lerp(a.b,b.b,t) };
+  }
+
+  // ---------- emitter ----------
+  function emit(n, cx, cy, cz, rgb, spreadR, speed, outwardBias=0){
+    for(let k=0;k<n;k++){
+      const i = (fxHead++ % MAX);
+
+      const a = Math.random()*Math.PI*2;
+      const rr = Math.pow(Math.random(), 0.45) * spreadR;
+
+      const x = cx + Math.cos(a)*rr + (Math.random()-0.5)*2.0;
+      const y = cy + Math.sin(a)*rr + (Math.random()-0.5)*2.0;
+      const z = cz + (Math.random()-0.5)*10.0;
+
+      fxPos[i*3]=x; fxPos[i*3+1]=y; fxPos[i*3+2]=z;
+
+      const dx=x-cx, dy=y-cy;
+      const d=Math.max(1e-3, Math.hypot(dx,dy));
+      const tx=-dy/d, ty=dx/d;
+
+      fxVel[i*3]   = tx*speed + (dx/d)*outwardBias*speed + (Math.random()-0.5)*0.30;
+      fxVel[i*3+1] = ty*speed + (dy/d)*outwardBias*speed + (Math.random()-0.5)*0.30;
+      fxVel[i*3+2] = (Math.random()-0.5)*0.12;
+
+      fxCol[i*3]=rgb.r; fxCol[i*3+1]=rgb.g; fxCol[i*3+2]=rgb.b;
+      fxSize[i]=Math.random()*1.9 + 0.65;
+      fxLife[i]=1.0;
+    }
+  }
+
+  // ---------- MediaPipe ----------
+  const videoElement = document.getElementById('debugVideo');
+  const canvasElement = document.getElementById('handCanvas');
+  const canvasCtx = canvasElement.getContext('2d');
+
+  const hands = new Hands({ locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
+  hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
+
+  const fingerUp = (lm, tip, pip) => lm[tip].y < lm[pip].y;
+  const distLm = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+
+  function classifyHand(lm){
+    const indexUp  = fingerUp(lm, 8, 6);
+    const middleUp = fingerUp(lm,12,10);
+    const ringUp   = fingerUp(lm,16,14);
+    const pinkyUp  = fingerUp(lm,20,18);
+
+    const isRed  = indexUp && !middleUp && !ringUp && !pinkyUp;
+    const isBlue = indexUp && middleUp && !ringUp && !pinkyUp;
+
+    let isVoid = false;
+    if(indexUp && middleUp){
+      const tipClose = distLm(lm[8], lm[12]) < 0.075;
+      const pipClose = distLm(lm[6], lm[10]) < 0.095;
+      const signTip = Math.sign(lm[8].x - lm[12].x);
+      const signPip = Math.sign(lm[6].x - lm[10].x);
+      const crossedX = (signTip !== 0 && signPip !== 0 && signTip !== signPip);
+      isVoid = tipClose && pipClose && crossedX && !ringUp && !pinkyUp;
+    }
+    return { isRed, isBlue, isVoid };
+  }
+
+  hands.onResults((res) => {
+    canvasElement.width = videoElement.videoWidth || 640;
+    canvasElement.height = videoElement.videoHeight || 480;
+    canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+    hasRedAnchor = false;
+    hasBlueAnchor = false;
+
+    let hR=false, hB=false, hV=false;
+
+    if (res.multiHandLandmarks) {
+      for (const lm of res.multiHandLandmarks) {
+        drawConnectors(canvasCtx, lm, HAND_CONNECTIONS, {color: '#00FFAA', lineWidth: 2});
+        drawLandmarks(canvasCtx, lm, {color: '#FFFFFF', lineWidth: 1, radius: 2});
+
+        const h = classifyHand(lm);
+        if(h.isVoid) hV=true;
+
+        if(h.isRed){
+          hR=true;
+          redAnchor.copy(lmToWorldXY(lm[8], 0)); // tip índice
+          hasRedAnchor = true;
+        }
+        if(h.isBlue){
+          hB=true;
+          const mid = { x:(lm[8].x+lm[12].x)/2, y:(lm[8].y+lm[12].y)/2 };
+          blueAnchor.copy(lmToWorldXY(mid, 0));  // entre tips
+          hasBlueAnchor = true;
+        }
+      }
+    }
+
+    if(hV){
+      activeTech = TECH.VOID;
+      return updateHUD();
+    }
+
+    if(hR && hB && hasRedAnchor && hasBlueAnchor){
+      const dWorld = redAnchor.distanceTo(blueAnchor);
+      activeTech = (dWorld <= PURPLE_NEAR_WORLD) ? TECH.PURPLE : TECH.NEUTRAL; // 👈 sin "charging"
+      // OJO: aunque activeTech sea NEUTRAL aquí, igual vamos a seguir renderizando rojo+azul (por anchors)
+    } else {
+      activeTech = hB ? TECH.BLUE : (hR ? TECH.RED : TECH.NEUTRAL);
+    }
+
+    updateHUD();
+  });
+
+  function updateHUD(){
+    const el = document.getElementById('techText');
+    el.textContent = activeTech;
+    const map = {
+      [TECH.RED]: '#ff3e3e',
+      [TECH.BLUE]: '#00d4ff',
+      [TECH.PURPLE]: '#bd00ff',
+      [TECH.VOID]: '#ffffff',
+      [TECH.NEUTRAL]: '#00d4ff'
+    };
+    el.style.color = map[activeTech] || '#00d4ff';
+  }
+
+  const cameraPipe = new Camera(videoElement, {
+    onFrame: async () => { await hands.send({ image: videoElement }); },
+    width: 640, height: 480
+  });
+  cameraPipe.start();
+
+  // ---------- animation ----------
+  let last = performance.now();
+
+  function animate(ms){
+    requestAnimationFrame(animate);
+    const dt = clamp((ms - last) / 16.666, 0.5, 2.0);
+    last = ms;
+    const t = ms * 0.001;
+
+    // Smooth anchors
+    if(hasRedAnchor) redAnchorSm.lerp(redAnchor, 0.35);
+    if(hasBlueAnchor) blueAnchorSm.lerp(blueAnchor, 0.35);
+
+    // If both anchors exist, compute fusion factor by distance
+    let fusion = 0;
+    if(hasRedAnchor && hasBlueAnchor){
+      const d = redAnchorSm.distanceTo(blueAnchorSm);
+      fusion = clamp(1 - (d / PURPLE_NEAR_WORLD), 0, 1);
+      fusion = smooth01(fusion); // más orgánico
+    }
+
+    // purpleBlend follows fusion quickly (instant purple feel, but still smooth)
+    const blendTarget = (activeTech === TECH.PURPLE) ? 1 : fusion * 0.65; // mientras se acercan ya “tintea” un poco
+    purpleBlend = lerp(purpleBlend, blendTarget, (activeTech === TECH.PURPLE ? 0.18 : 0.10) * dt);
+
+    // ---- OCEAN ----
+    {
+      const p = oceanGeom.attributes.position.array;
+      const c = oceanGeom.attributes.color.array;
+
+      const techPush = (activeTech === TECH.NEUTRAL) ? 0.0 : 0.22;
+      const amp = 4.5 + techPush * 2.0;
+
+      const w1 = 0.9, w2 = 1.4;
+      const k1 = 0.035, k2 = 0.022;
+
+      for(let i=0;i<OCEAN_COUNT;i++){
+        const bx = baseX[i];
+        const by = baseY[i];
+
+        const wave =
+          Math.sin(bx*k1 + t*w1) * 0.65 +
+          Math.cos(by*k2 + t*w2) * 0.55 +
+          Math.sin((bx+by)*0.018 + t*0.7) * 0.35;
+
+        const n = (vnoise2(bx*0.015 + t*0.12, by*0.015 + t*0.10) - 0.5);
+
+        const driftX = Math.sin(by*0.02 + t*0.35) * 0.85;
+        const driftY = Math.cos(bx*0.02 + t*0.33) * 0.85;
+
+        p[i*3]   = bx + driftX * (0.35 + techPush*0.35);
+        p[i*3+1] = by + driftY * (0.35 + techPush*0.35);
+        p[i*3+2] = (wave + n*0.9) * amp;
+
+        const crest = clamp((p[i*3+2] / (amp*1.4)) * 0.5 + 0.5, 0, 1);
+        const base = 0.06;
+        c[i*3]   = base + crest * 0.06;
+        c[i*3+1] = 0.14 + crest * 0.14;
+        c[i*3+2] = 0.28 + crest * 0.18;
+      }
+
+      oceanGeom.attributes.position.needsUpdate = true;
+      oceanGeom.attributes.color.needsUpdate = true;
+    }
+
+    // ---- EMIT ----
+    // Regla nueva: si hay anchors, siempre emiten (aunque activeTech sea NEUTRAL).
+    // Y si están cerca, ambos se tiñen a morado + aparece núcleo morado en el medio.
+    if(hasRedAnchor){
+      const rCol = mixRGB(COL_RED, COL_PURP, purpleBlend);
+      emit(420, redAnchorSm.x, redAnchorSm.y, redAnchorSm.z, rCol, 14, 3.2, +1.05);
+    }
+    if(hasBlueAnchor){
+      const bCol = mixRGB(COL_BLUE, COL_PURP, purpleBlend);
+      emit(420, blueAnchorSm.x, blueAnchorSm.y, blueAnchorSm.z, bCol, 26, 2.9, -0.8);
+    }
+
+    // Núcleo morado de fusión (lo que hace que NO se vea “separado”)
+    if((activeTech === TECH.PURPLE || fusion > 0.35) && hasRedAnchor && hasBlueAnchor){
+      const mid = new THREE.Vector3().addVectors(redAnchorSm, blueAnchorSm).multiplyScalar(0.5);
+
+      // mientras más cerca, más denso y “quemado”
+      const coreBoost = (activeTech === TECH.PURPLE) ? 1 : fusion;
+      const nCore = Math.floor(220 + 460 * coreBoost);
+      const spread = lerp(18, 10, coreBoost);
+      const speed  = lerp(2.2, 3.0, coreBoost);
+
+      emit(nCore, mid.x, mid.y, mid.z, COL_PURP, spread, speed, -0.15);
+
+      // tira un “puente” para sensación de mezcla
+      const bridge = Math.floor(120 * coreBoost);
+      for(let i=0;i<bridge;i++){
+        const u = Math.random();
+        const p = new THREE.Vector3().lerpVectors(redAnchorSm, blueAnchorSm, u);
+        emit(1, p.x, p.y, p.z, COL_PURP, 8, 2.1, -0.12);
+      }
+    }
+
+    // Void extra (centrado por ahora)
+    if(activeTech === TECH.VOID){
+      emit(520, 0,0,0, COL_VOID, 22, 2.35, -0.4);
+    }
+
+    // ---- update FX particles ----
+    const FORCE_GAIN = 1.45;
+    const DAMP = 0.90;
+    const NOISE_FREQ = 0.020;
+    const CHAOS = 0.16;
+    const EDGE = 360;
+
+    for(let i=0;i<MAX;i++){
+      if(fxLife[i] <= 0) continue;
+
+      const ix=i*3;
+      let x=fxPos[ix], y=fxPos[ix+1];
+      const d = Math.max(1e-3, Math.hypot(x,y));
+
+      let swirl = 0.020 + (1/(d*0.06+1)) * 0.10;
+      let fx = -y * swirl;
+      let fy =  x * swirl;
+
+      const n1 = (vnoise2(x*NOISE_FREQ + t*1.2, y*NOISE_FREQ + t*0.3) - 0.5);
+      const n2 = (vnoise2(x*NOISE_FREQ + t*0.4, y*NOISE_FREQ + t*1.4) - 0.5);
+      fx += n1 * (CHAOS + 0.15/(d*0.05+1));
+      fy += n2 * (CHAOS + 0.15/(d*0.05+1));
+
+      if(d < 18){
+        fx += (-x) * 0.007;
+        fy += (-y) * 0.007;
+        fx += -y * 0.07;
+        fy +=  x * 0.07;
+      }
+
+      const edgeT = clamp((d-EDGE)/120, 0, 1);
+      fx += (-x/d) * edgeT * 0.22;
+      fy += (-y/d) * edgeT * 0.22;
+
+      fxVel[ix]   = fxVel[ix]   * DAMP + fx * 0.085 * FORCE_GAIN * dt;
+      fxVel[ix+1] = fxVel[ix+1] * DAMP + fy * 0.085 * FORCE_GAIN * dt;
+      fxVel[ix+2] = fxVel[ix+2] * 0.96 + (Math.random()-0.5) * 0.06;
+
+      fxPos[ix]   += fxVel[ix]   * dt;
+      fxPos[ix+1] += fxVel[ix+1] * dt;
+      fxPos[ix+2] += fxVel[ix+2] * dt;
+
+      // disipa rápido en neutral para que no se queden “pegadas”
+      const decay = (activeTech === TECH.NEUTRAL) ? 0.16 : 0.022;
+      fxLife[i] = Math.max(0, fxLife[i] - decay * dt);
+
+      const coreT = clamp(1 - d/55, 0, 1);
+      const glow = 0.35 + coreT*1.65;
+
+      fxCol[ix]   = clamp(fxCol[ix]   * (1.0 + (glow-1)*0.015), 0, 2.0);
+      fxCol[ix+1] = clamp(fxCol[ix+1] * (1.0 + (glow-1)*0.015), 0, 2.0);
+      fxCol[ix+2] = clamp(fxCol[ix+2] * (1.0 + (glow-1)*0.015), 0, 2.0);
+    }
+
+    fxGeom.attributes.position.needsUpdate = true;
+    fxGeom.attributes.color.needsUpdate = true;
+    fxGeom.attributes.size.needsUpdate = true;
+
+    bloomPass.strength =
+      1.45 +
+      purpleBlend*1.25 +
+      (activeTech===TECH.VOID ? 0.75 : 0);
+
+    composer.render();
+  }
+
+  requestAnimationFrame(animate);
+
+  window.addEventListener("resize", ()=>{
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    composer.setSize(window.innerWidth, window.innerHeight);
+  });
+</script>
+</body>
+</html>

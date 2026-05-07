@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>JJK — AR Mode</title>
+  <style>
+    *, *::before, *::after { margin:0; padding:0; box-sizing:border-box; }
+    html, body { width:100%; height:100%; overflow:hidden; background:#000; font-family:'Segoe UI',sans-serif; }
+
+    /* z1: canvas 2D = cámara espejada como fondo */
+    #bgCanvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+    }
+
+    /* z2: WebGL Three.js — partículas encima de la cámara */
+    #glCanvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 2;
+      pointer-events: none;
+    }
+
+    /* HUD */
+    #hud {
+      position: fixed; top:20px; left:20px; z-index:50;
+      color:white; background:rgba(0,0,0,0.5);
+      border:1px solid rgba(255,255,255,0.15); border-radius:15px;
+      padding:14px 18px; backdrop-filter:blur(14px); pointer-events:none; min-width:280px;
+    }
+    #techText { font-size:26px; font-weight:900; text-transform:uppercase; letter-spacing:2px; }
+    #sub { font-size:11px; margin-top:6px; opacity:.75; line-height:1.5; }
+    #pill {
+      display:inline-block; margin-top:10px; font-size:11px;
+      padding:4px 10px; border-radius:999px;
+      border:1px solid rgba(255,255,255,.15); background:rgba(0,0,0,.25);
+    }
+
+    /* mini debug landmarks */
+    #camWrap {
+      position:fixed; top:20px; right:20px;
+      width:180px; aspect-ratio:4/3;
+      border-radius:12px; overflow:hidden;
+      border:2px solid rgba(255,255,255,0.25); z-index:100;
+    }
+    #mpVideo { position:absolute; width:100%; height:100%; object-fit:cover; transform:scaleX(-1); opacity:.5; }
+    #handCanvas { position:absolute; width:100%; height:100%; transform:scaleX(-1); z-index:101; }
+
+    #arBadge {
+      position:fixed; bottom:20px; right:20px; z-index:200;
+      font-size:11px; font-weight:700; letter-spacing:2px; text-transform:uppercase;
+      color:rgba(255,255,255,0.45); border:1px solid rgba(255,255,255,0.12);
+      padding:5px 12px; border-radius:999px;
+      backdrop-filter:blur(8px); background:rgba(0,0,0,0.3);
+    }
+
+    /* video oculto — sólo fuente del stream */
+    #srcVideo { display:none; }
+  </style>
+
+  <script type="importmap">
+    {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+<video id="srcVideo" playsinline autoplay muted></video>
+<canvas id="bgCanvas"></canvas>
+
+<div id="hud">
+  <div id="techText" style="color:#00d4ff;">NEUTRAL</div>
+  <div id="sub">
+    Neutral = océano tranquilo<br/>
+    🔴 1 dedo (índice) → sale del tip<br/>
+    🔵 2 dedos (índice+medio) → sale entre tips<br/>
+    🟣 Acerca 🔴 y 🔵 → PÚRPURA instantáneo<br/>
+    🌀 Dedos cruzados → Void
+  </div>
+  <div id="pill">● AR MODE — cámara como fondo</div>
+</div>
+
+<div id="camWrap">
+  <video id="mpVideo" playsinline></video>
+  <canvas id="handCanvas"></canvas>
+</div>
+
+<div id="arBadge">AR · JJK</div>
+
+<script type="module">
+import * as THREE from "three";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass }     from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass} from "three/addons/postprocessing/UnrealBloomPass.js";
+
+/* ─── helpers ─── */
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const smooth01=t=>t*t*(3-2*t);
+const hash2=(x,y)=>{const s=Math.sin(x*127.1+y*311.7)*43758.5453;return s-Math.floor(s);};
+const fade=t=>t*t*(3-2*t);
+function vnoise2(x,y){
+  const ix=Math.floor(x),iy=Math.floor(y),fx=x-ix,fy=y-iy,u=fade(fx),v=fade(fy);
+  return lerp(lerp(hash2(ix,iy),hash2(ix+1,iy),u),lerp(hash2(ix,iy+1),hash2(ix+1,iy+1),u),v);
+}
+
+/* ─── BG CANVAS — dibuja cámara espejada cada frame ─── */
+const bgCanvas = document.getElementById('bgCanvas');
+const bgCtx    = bgCanvas.getContext('2d');
+const srcVideo = document.getElementById('srcVideo');
+
+function resizeBg(){
+  bgCanvas.width  = window.innerWidth;
+  bgCanvas.height = window.innerHeight;
+}
+resizeBg();
+
+function drawBg(){
+  const vw=srcVideo.videoWidth||1, vh=srcVideo.videoHeight||1;
+  const cw=bgCanvas.width, ch=bgCanvas.height;
+  if(srcVideo.readyState < 2){
+    bgCtx.fillStyle='#000';
+    bgCtx.fillRect(0,0,cw,ch);
+    return;
+  }
+  // object-fit:cover + espejo
+  const scale=Math.max(cw/vw, ch/vh);
+  const dw=vw*scale, dh=vh*scale;
+  const dx=(cw-dw)/2, dy=(ch-dh)/2;
+  bgCtx.save();
+  bgCtx.translate(cw,0);
+  bgCtx.scale(-1,1);
+  bgCtx.drawImage(srcVideo, cw-dx-dw, dy, dw, dh);
+  bgCtx.restore();
+}
+
+/* ─── THREE.JS — alpha:true, transparente encima del bgCanvas ─── */
+const scene  = new THREE.Scene();
+const cam3   = new THREE.PerspectiveCamera(70,innerWidth/innerHeight,0.1,2000);
+cam3.position.z = 140;
+
+const renderer = new THREE.WebGLRenderer({antialias:false, alpha:true, premultipliedAlpha:false});
+renderer.setSize(innerWidth,innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setClearColor(0x000000,0);
+renderer.domElement.id='glCanvas';
+document.body.appendChild(renderer.domElement);
+
+// Composer — usar renderTarget con alpha
+const rtParams = {
+  minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter,
+  format:THREE.RGBAFormat, stencilBuffer:false
+};
+const rt1 = new THREE.WebGLRenderTarget(innerWidth,innerHeight,rtParams);
+const rt2 = new THREE.WebGLRenderTarget(innerWidth,innerHeight,rtParams);
+const composer = new EffectComposer(renderer, rt1);
+composer.renderTarget1 = rt1;
+composer.renderTarget2 = rt2;
+composer.addPass(new RenderPass(scene, cam3));
+const bloomPass=new UnrealBloomPass(new THREE.Vector2(innerWidth,innerHeight),1.65,0.6,0.16);
+composer.addPass(bloomPass);
+
+/* landmark → world XY */
+function lmToWorld(lm,z=0){
+  const nx=(1-lm.x)*2-1, ny=-(lm.y*2-1);
+  const v=new THREE.Vector3(nx,ny,0.5).unproject(cam3);
+  const dir=v.sub(cam3.position).normalize();
+  const t=(z-cam3.position.z)/dir.z;
+  return cam3.position.clone().add(dir.multiplyScalar(t));
+}
+
+/* ─── TECH STATE ─── */
+const TECH={NEUTRAL:'NEUTRAL',RED:'ROJO',BLUE:'AZUL',PURPLE:'PÚRPURA',VOID:'VACÍO'};
+let activeTech=TECH.NEUTRAL, purpleBlend=0;
+const PURPLE_NEAR=20;
+const rA=new THREE.Vector3(), bA=new THREE.Vector3();
+let hasR=false, hasB=false;
+const rAs=new THREE.Vector3(), bAs=new THREE.Vector3();
+
+/* ─── FX PARTICLES ─── */
+const MAX=22000;
+const fxPos=new Float32Array(MAX*3), fxCol=new Float32Array(MAX*3);
+const fxVel=new Float32Array(MAX*3), fxSize=new Float32Array(MAX);
+const fxLife=new Float32Array(MAX);
+let fxHead=0;
+const fxGeom=new THREE.BufferGeometry();
+fxGeom.setAttribute('position',new THREE.BufferAttribute(fxPos,3));
+fxGeom.setAttribute('color',   new THREE.BufferAttribute(fxCol,3));
+fxGeom.setAttribute('size',    new THREE.BufferAttribute(fxSize,1));
+
+/* ─── OCEAN ─── */
+const GX=170,GY=100,OC=GX*GY;
+const ocPos=new Float32Array(OC*3),ocCol=new Float32Array(OC*3),ocSize=new Float32Array(OC);
+const bX=new Float32Array(OC),bY=new Float32Array(OC);
+for(let i=0,y=0;y<GY;y++) for(let x=0;x<GX;x++,i++){
+  const px=(x/(GX-1)-.5)*360, py=(y/(GY-1)-.5)*210;
+  bX[i]=px; bY[i]=py;
+  ocPos[i*3]=px; ocPos[i*3+1]=py;
+  ocCol[i*3]=.06; ocCol[i*3+1]=.14; ocCol[i*3+2]=.28;
+  ocSize[i]=.65+Math.random()*.55;
+}
+const oceanGeom=new THREE.BufferGeometry();
+oceanGeom.setAttribute('position',new THREE.BufferAttribute(ocPos,3));
+oceanGeom.setAttribute('color',   new THREE.BufferAttribute(ocCol,3));
+oceanGeom.setAttribute('size',    new THREE.BufferAttribute(ocSize,1));
+
+/* ─── MATERIAL ─── */
+const mat=new THREE.ShaderMaterial({
+  transparent:true, blending:THREE.AdditiveBlending, depthWrite:false,
+  vertexShader:`
+    attribute float size; attribute vec3 color;
+    varying vec3 vColor; varying float vFade;
+    void main(){
+      vColor=color;
+      vec4 mv=modelViewMatrix*vec4(position,1.0);
+      float z=max(1.0,-mv.z);
+      gl_PointSize=size*(430.0/z);
+      gl_Position=projectionMatrix*mv;
+      vFade=clamp(1.0-(abs(mv.z)/380.0),0.35,1.0);
+    }`,
+  fragmentShader:`
+    varying vec3 vColor; varying float vFade;
+    void main(){
+      float r=length(gl_PointCoord-vec2(0.5));
+      if(r>0.5) discard;
+      float core=smoothstep(0.5,0.0,r);
+      float halo=smoothstep(0.9,0.2,r)*0.18;
+      float a=(core+halo)*vFade;
+      gl_FragColor=vec4(vColor+core*0.25,a);
+    }`
+});
+
+scene.add(new THREE.Points(oceanGeom,mat));
+scene.add(new THREE.Points(fxGeom,mat));
+
+/* ─── COLORS ─── */
+const CR={r:1.0,g:.18,b:.10}, CB={r:.12,g:.62,b:1.0};
+const CV={r:.35,g:.98,b:1.0}, CP={r:.72,g:.06,b:1.0};
+const mixC=(a,b,t)=>({r:lerp(a.r,b.r,t),g:lerp(a.g,b.g,t),b:lerp(a.b,b.b,t)});
+
+function emit(n,cx,cy,cz,rgb,sr,sp,ob=0){
+  for(let k=0;k<n;k++){
+    const i=fxHead++%MAX, a=Math.random()*Math.PI*2;
+    const rr=Math.pow(Math.random(),.45)*sr;
+    const x=cx+Math.cos(a)*rr+(Math.random()-.5)*2;
+    const y=cy+Math.sin(a)*rr+(Math.random()-.5)*2;
+    const z=cz+(Math.random()-.5)*10;
+    fxPos[i*3]=x; fxPos[i*3+1]=y; fxPos[i*3+2]=z;
+    const dx=x-cx,dy=y-cy,d=Math.max(1e-3,Math.hypot(dx,dy));
+    fxVel[i*3]=(-dy/d)*sp+(dx/d)*ob*sp+(Math.random()-.5)*.3;
+    fxVel[i*3+1]=(dx/d)*sp+(dy/d)*ob*sp+(Math.random()-.5)*.3;
+    fxVel[i*3+2]=(Math.random()-.5)*.12;
+    fxCol[i*3]=rgb.r; fxCol[i*3+1]=rgb.g; fxCol[i*3+2]=rgb.b;
+    fxSize[i]=Math.random()*1.9+.65; fxLife[i]=1.0;
+  }
+}
+
+/* ─── CÁMARA + MEDIAPIPE ─── */
+const mpVideo   =document.getElementById('mpVideo');
+const handCanvas=document.getElementById('handCanvas');
+const hCtx      =handCanvas.getContext('2d');
+
+navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:1280,height:720},audio:false})
+  .then(stream=>{
+    srcVideo.srcObject=stream;
+    srcVideo.play();
+    mpVideo.srcObject=stream;
+    mpVideo.play();
+  }).catch(e=>console.error('Cam error:',e));
+
+const fingerUp=(lm,tip,pip)=>lm[tip].y<lm[pip].y;
+const distLm=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+
+function classify(lm){
+  const iU=fingerUp(lm,8,6), mU=fingerUp(lm,12,10);
+  const rU=fingerUp(lm,16,14), pU=fingerUp(lm,20,18);
+  const isRed=iU&&!mU&&!rU&&!pU, isBlue=iU&&mU&&!rU&&!pU;
+  let isVoid=false;
+  if(iU&&mU){
+    const tc=distLm(lm[8],lm[12])<.075, pc=distLm(lm[6],lm[10])<.095;
+    const st=Math.sign(lm[8].x-lm[12].x), sp2=Math.sign(lm[6].x-lm[10].x);
+    isVoid=tc&&pc&&st!==0&&sp2!==0&&st!==sp2&&!rU&&!pU;
+  }
+  return{isRed,isBlue,isVoid};
+}
+
+const hands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+hands.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.7,minTrackingConfidence:.7});
+hands.onResults(res=>{
+  handCanvas.width=mpVideo.videoWidth||640;
+  handCanvas.height=mpVideo.videoHeight||480;
+  hCtx.clearRect(0,0,handCanvas.width,handCanvas.height);
+  hasR=false; hasB=false;
+  let hR=false,hB=false,hV=false;
+  if(res.multiHandLandmarks){
+    for(const lm of res.multiHandLandmarks){
+      drawConnectors(hCtx,lm,HAND_CONNECTIONS,{color:'#00FFAA',lineWidth:2});
+      drawLandmarks(hCtx,lm,{color:'#FFFFFF',lineWidth:1,radius:2});
+      const h=classify(lm);
+      if(h.isVoid) hV=true;
+      if(h.isRed){ hR=true; rA.copy(lmToWorld(lm[8])); hasR=true; }
+      if(h.isBlue){ hB=true; const m={x:(lm[8].x+lm[12].x)/2,y:(lm[8].y+lm[12].y)/2}; bA.copy(lmToWorld(m)); hasB=true; }
+    }
+  }
+  if(hV){activeTech=TECH.VOID;return updateHUD();}
+  if(hR&&hB&&hasR&&hasB){
+    activeTech=rA.distanceTo(bA)<=PURPLE_NEAR?TECH.PURPLE:TECH.NEUTRAL;
+  } else {
+    activeTech=hB?TECH.BLUE:(hR?TECH.RED:TECH.NEUTRAL);
+  }
+  updateHUD();
+});
+
+const cameraPipe=new Camera(mpVideo,{
+  onFrame:async()=>{await hands.send({image:mpVideo});},
+  width:640,height:480
+});
+cameraPipe.start();
+
+function updateHUD(){
+  const el=document.getElementById('techText');
+  el.textContent=activeTech;
+  const m={[TECH.RED]:'#ff3e3e',[TECH.BLUE]:'#00d4ff',[TECH.PURPLE]:'#bd00ff',[TECH.VOID]:'#ffffff',[TECH.NEUTRAL]:'#00d4ff'};
+  el.style.color=m[activeTech]||'#00d4ff';
+}
+
+/* ─── LOOP ─── */
+let last=performance.now();
+function animate(ms){
+  requestAnimationFrame(animate);
+  const dt=clamp((ms-last)/16.666,.5,2); last=ms;
+  const t=ms*.001;
+
+  /* 1. bg — cámara en canvas 2D */
+  drawBg();
+
+  /* 2. smooth anchors */
+  if(hasR) rAs.lerp(rA,.35);
+  if(hasB) bAs.lerp(bA,.35);
+
+  let fusion=0;
+  if(hasR&&hasB){
+    const d=rAs.distanceTo(bAs);
+    fusion=smooth01(clamp(1-(d/PURPLE_NEAR),0,1));
+  }
+  const bt=(activeTech===TECH.PURPLE)?1:fusion*.65;
+  purpleBlend=lerp(purpleBlend,bt,(activeTech===TECH.PURPLE?.18:.10)*dt);
+
+  /* 3. ocean */
+  {
+    const p=oceanGeom.attributes.position.array, c=oceanGeom.attributes.color.array;
+    const tp=(activeTech===TECH.NEUTRAL)?0:.22, amp=4.5+tp*2;
+    for(let i=0;i<OC;i++){
+      const bx=bX[i],by=bY[i];
+      const w=Math.sin(bx*.035+t*.9)*.65+Math.cos(by*.022+t*1.4)*.55+Math.sin((bx+by)*.018+t*.7)*.35;
+      const n=(vnoise2(bx*.015+t*.12,by*.015+t*.1)-.5);
+      p[i*3]  =bx+Math.sin(by*.02+t*.35)*.85*(.35+tp*.35);
+      p[i*3+1]=by+Math.cos(bx*.02+t*.33)*.85*(.35+tp*.35);
+      p[i*3+2]=(w+n*.9)*amp;
+      const cr=clamp((p[i*3+2]/(amp*1.4))*.5+.5,0,1);
+      c[i*3]=.06+cr*.06; c[i*3+1]=.14+cr*.14; c[i*3+2]=.28+cr*.18;
+    }
+    oceanGeom.attributes.position.needsUpdate=true;
+    oceanGeom.attributes.color.needsUpdate=true;
+  }
+
+  /* 4. emit */
+  if(hasR) emit(420,rAs.x,rAs.y,rAs.z,mixC(CR,CP,purpleBlend),14,3.2,1.05);
+  if(hasB) emit(420,bAs.x,bAs.y,bAs.z,mixC(CB,CP,purpleBlend),26,2.9,-.8);
+  if((activeTech===TECH.PURPLE||fusion>.35)&&hasR&&hasB){
+    const mid=new THREE.Vector3().addVectors(rAs,bAs).multiplyScalar(.5);
+    const cb=(activeTech===TECH.PURPLE)?1:fusion;
+    emit(Math.floor(220+460*cb),mid.x,mid.y,mid.z,CP,lerp(18,10,cb),lerp(2.2,3,cb),-.15);
+    for(let i=0;i<Math.floor(120*cb);i++){
+      const u=Math.random();
+      const pp=new THREE.Vector3().lerpVectors(rAs,bAs,u);
+      emit(1,pp.x,pp.y,pp.z,CP,8,2.1,-.12);
+    }
+  }
+  if(activeTech===TECH.VOID) emit(520,0,0,0,CV,22,2.35,-.4);
+
+  /* 5. update particles */
+  const DAMP=.90,NF=.020,CHAOS=.16,EDGE=360;
+  for(let i=0;i<MAX;i++){
+    if(fxLife[i]<=0) continue;
+    const ix=i*3;
+    let x=fxPos[ix],y=fxPos[ix+1];
+    const d=Math.max(1e-3,Math.hypot(x,y));
+    let fx=-y*(.020+1/(d*.06+1)*.10), fy=x*(.020+1/(d*.06+1)*.10);
+    fx+=(vnoise2(x*NF+t*1.2,y*NF+t*.3)-.5)*(CHAOS+.15/(d*.05+1));
+    fy+=(vnoise2(x*NF+t*.4,y*NF+t*1.4)-.5)*(CHAOS+.15/(d*.05+1));
+    if(d<18){fx+=(-x)*.007+(-y)*.07; fy+=(-y)*.007+x*.07;}
+    const et=clamp((d-EDGE)/120,0,1);
+    fx+=(-x/d)*et*.22; fy+=(-y/d)*et*.22;
+    fxVel[ix]  =fxVel[ix]  *DAMP+fx*.085*1.45*dt;
+    fxVel[ix+1]=fxVel[ix+1]*DAMP+fy*.085*1.45*dt;
+    fxVel[ix+2]=fxVel[ix+2]*.96+(Math.random()-.5)*.06;
+    fxPos[ix]  +=fxVel[ix]  *dt;
+    fxPos[ix+1]+=fxVel[ix+1]*dt;
+    fxPos[ix+2]+=fxVel[ix+2]*dt;
+    const decay=(activeTech===TECH.NEUTRAL)?.16:.022;
+    fxLife[i]=Math.max(0,fxLife[i]-decay*dt);
+    const g=.35+clamp(1-d/55,0,1)*1.65;
+    fxCol[ix]  =clamp(fxCol[ix]  *(1+(g-1)*.015),0,2);
+    fxCol[ix+1]=clamp(fxCol[ix+1]*(1+(g-1)*.015),0,2);
+    fxCol[ix+2]=clamp(fxCol[ix+2]*(1+(g-1)*.015),0,2);
+  }
+  fxGeom.attributes.position.needsUpdate=true;
+  fxGeom.attributes.color.needsUpdate=true;
+  fxGeom.attributes.size.needsUpdate=true;
+
+  bloomPass.strength=1.45+purpleBlend*1.25+(activeTech===TECH.VOID?.75:0);
+
+  /* 6. render WebGL transparente sobre bgCanvas */
+  renderer.setClearColor(0x000000,0);
+  composer.render();
+}
+requestAnimationFrame(animate);
+
+window.addEventListener('resize',()=>{
+  resizeBg();
+  cam3.aspect=innerWidth/innerHeight;
+  cam3.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+  composer.setSize(innerWidth,innerHeight);
+});
+</script>
+</body>
+</html>
